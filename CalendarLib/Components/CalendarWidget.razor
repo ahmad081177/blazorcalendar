@@ -1,0 +1,246 @@
+@using CalendarLib.Models
+@using CalendarLib.Services
+@using Microsoft.JSInterop
+@inject IJSRuntime JS
+@inject ICalendarService CalendarService
+@implements IDisposable
+
+<div class="calendar-widget">
+    <div class="calendar-toolbar mb-2">
+        <button class="btn btn-sm btn-outline-primary me-1" @onclick="Prev">Previous</button>
+        <button class="btn btn-sm btn-outline-primary me-1" @onclick="Next">Next</button>
+        <button class="btn btn-sm btn-outline-secondary" @onclick="Today">Today</button>
+    </div>
+
+    <div id="@CalendarId"></div>
+
+    @if (ShowEventModal)
+    {
+        <div class="modal fade show d-block" tabindex="-1" style="background-color: rgba(0,0,0,0.5);">
+            <div class="modal-dialog">
+                <div class="modal-content">
+                    <div class="modal-header">
+                        <h5 class="modal-title">@ModalTitle</h5>
+                        <button type="button" class="btn-close" @onclick="CloseModal"></button>
+                    </div>
+                    <div class="modal-body">
+                        <div class="mb-2">
+                            <label class="form-label">Title</label>
+                            <input class="form-control" @bind="EditEvent.Title" />
+                        </div>
+                        <div class="mb-2">
+                            <label class="form-label">Start</label>
+                            <input class="form-control" type="datetime-local" @bind="StartLocal" />
+                        </div>
+                        <div class="mb-2">
+                            <label class="form-label">End</label>
+                            <input class="form-control" type="datetime-local" @bind="EndLocal" />
+                        </div>
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="checkbox" @bind="EditEvent.IsOutOfOffice" id="@($"oooCheck-{CalendarId}")" />
+                            <label class="form-check-label" for="@($"oooCheck-{CalendarId}")">Out of Office</label>
+                        </div>
+                        <div class="mb-2">
+                            <label class="form-label">Description</label>
+                            <textarea class="form-control" @bind="EditEvent.Description" rows="3"></textarea>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        @if (EditEvent.Id > 0)
+                        {
+                            <button class="btn btn-danger" @onclick="DeleteEvent">Delete</button>
+                        }
+                        <button class="btn btn-secondary" @onclick="CloseModal">Cancel</button>
+                        <button class="btn btn-primary" @onclick="SaveEvent">Save</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    }
+</div>
+
+@code {
+    private DotNetObjectReference<CalendarWidget>? objRef;
+    private string CalendarId = $"calendar-{Guid.NewGuid():N}";
+    private string ModalTitle = "New Event";
+    private CalendarEvent EditEvent = new();
+    private DateTime StartLocal { get; set; }
+    private DateTime EndLocal { get; set; }
+    private bool ShowEventModal { get; set; } = false;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            objRef = DotNetObjectReference.Create(this);
+            
+            var maxAttempts = 30;
+            var attemptCount = 0;
+            
+            while (attemptCount < maxAttempts)
+            {
+                try
+                {
+                    var jsLoaded = await JS.InvokeAsync<bool>("eval", "!!(window.FullCalendar && window.initCalendarWidget)");
+                    
+                    if (jsLoaded)
+                    {
+                        Console.WriteLine($"JavaScript libraries loaded, initializing calendar: {CalendarId}");
+                        await JS.InvokeVoidAsync("initCalendarWidget", CalendarId, objRef);
+                        
+                        var calendarCreated = await JS.InvokeAsync<bool>("eval", $"!!window._calendars && !!window._calendars['{CalendarId}']");
+                        
+                        if (calendarCreated)
+                        {
+                            Console.WriteLine($"Calendar created successfully: {CalendarId}");
+                            break;
+                        }
+                        else
+                        {
+                            Console.WriteLine($"Calendar not created, retrying... Attempt {attemptCount + 1}");
+                            await Task.Delay(200);
+                            attemptCount++;
+                        }
+                    }
+                    else
+                    {
+                        Console.WriteLine($"Waiting for JS libraries... Attempt {attemptCount + 1}");
+                        await Task.Delay(300);
+                        attemptCount++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"Calendar init attempt {attemptCount + 1} failed: {ex.Message}");
+                    await Task.Delay(300);
+                    attemptCount++;
+                }
+            }
+
+            if (attemptCount >= maxAttempts)
+            {
+                Console.WriteLine($"Failed to initialize calendar {CalendarId} after {maxAttempts} attempts");
+            }
+        }
+    }
+
+    [JSInvokable]
+    public async Task<string> GetEvents(string start, string end)
+    {
+        try
+        {
+            var events = await CalendarService.GetEventsAsync(DateTime.Parse(start), DateTime.Parse(end));
+            
+            var fullCalendarEvents = events.Select(e => new
+            {
+                id = e.Id.ToString(),
+                title = e.Title,
+                start = e.StartTime.ToString("yyyy-MM-ddTHH:mm:ss"),
+                end = e.EndTime.ToString("yyyy-MM-ddTHH:mm:ss"),
+                backgroundColor = e.IsOutOfOffice ? "#dc3545" : "#0d6efd",
+                borderColor = e.IsOutOfOffice ? "#dc3545" : "#0d6efd",
+                extendedProps = new
+                {
+                    description = e.Description,
+                    isOutOfOffice = e.IsOutOfOffice
+                }
+            });
+            
+            return System.Text.Json.JsonSerializer.Serialize(fullCalendarEvents);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error getting events: {ex.Message}");
+            return "[]";
+        }
+    }
+
+    [JSInvokable]
+    public Task OnSelect(string start, string end)
+    {
+        EditEvent = new CalendarEvent();
+        EditEvent.StartTime = DateTime.Parse(start);
+        EditEvent.EndTime = DateTime.Parse(end);
+        StartLocal = EditEvent.StartTime;
+        EndLocal = EditEvent.EndTime;
+        ModalTitle = "New Event";
+        ShowEventModal = true;
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    [JSInvokable]
+    public async Task OnEventClick(int id)
+    {
+        try
+        {
+            var ev = await CalendarService.GetEventByIdAsync(id);
+            if (ev != null)
+            {
+                EditEvent = ev;
+                StartLocal = ev.StartTime;
+                EndLocal = ev.EndTime;
+                ModalTitle = "Edit Event";
+                ShowEventModal = true;
+                StateHasChanged();
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error loading event {id}: {ex.Message}");
+        }
+    }
+
+    private async Task SaveEvent()
+    {
+        try
+        {
+            EditEvent.StartTime = StartLocal;
+            EditEvent.EndTime = EndLocal;
+
+            if (EditEvent.Id == 0)
+                await CalendarService.AddEventAsync(EditEvent);
+            else
+                await CalendarService.UpdateEventAsync(EditEvent);
+
+            await JS.InvokeVoidAsync("refreshCalendarWidget", CalendarId);
+            CloseModal();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error saving event: {ex.Message}");
+        }
+    }
+    
+    private void CloseModal()
+    {
+        ShowEventModal = false;
+        StateHasChanged();
+    }
+    
+    private async Task DeleteEvent()
+    {
+        try
+        {
+            if (EditEvent.Id > 0)
+            {
+                await CalendarService.DeleteEventAsync(EditEvent.Id);
+                await JS.InvokeVoidAsync("refreshCalendarWidget", CalendarId);
+                CloseModal();
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error deleting event: {ex.Message}");
+        }
+    }
+
+    private async Task Prev() => await JS.InvokeVoidAsync("calendarNavigateWidget", CalendarId, "prev");
+    private async Task Next() => await JS.InvokeVoidAsync("calendarNavigateWidget", CalendarId, "next");
+    private async Task Today() => await JS.InvokeVoidAsync("calendarNavigateWidget", CalendarId, "today");
+
+    public void Dispose()
+    {
+        objRef?.Dispose();
+    }
+}
